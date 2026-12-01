@@ -16,6 +16,52 @@ compatibility.
 
 ---
 
+## 2026-12-01 — sync from e5feebf → f65586f
+
+**Upstream SHA:** `f65586f32ef0824d4d0e961c06a8e20a409b7eb7`
+**Synced on:** 2026-12-01
+**Previous SHA:** `e5feebfc0b45c4aaf27a57ce6fb92e2ca268365d`
+
+### In-scope upstream commits pulled this cycle
+
+| Short SHA | Date | Subject |
+|-----------|------|---------|
+| `08cf57a` | 2026-11-20 | fix: filter Pebble notices by type in ops.testing (#2917) |
+| `5621c3b` | 2026-11-30 | fix: treat a check threshold of 0 as unset in ops.testing, as Pebble does (#2959) |
+
+61 upstream commits landed in `e5feebf..f65586f`; only these two touched
+`ops/_private/` or `ops/testing.py`, and in both cases only
+`ops/_private/harness.py`. Their `testing/` (scenario consistency checker and
+e2e tests) changes are out of scope.
+
+### Adaptations this cycle
+
+No Python 3.8 / ops 2.23 adaptation needed — the upstream diff applied cleanly
+(line offset +45) to `src/harness/harness.py`.
+
+- `08cf57a`: `_TestingPebbleClient._notice_matches` now compares
+  `notice.type.value` (when it is a `pebble.NoticeType`) against the requested
+  type strings. `pebble.NoticeType` exists in ops 2.23, so applied verbatim.
+- `5621c3b`: the three places that default a check's threshold now use
+  `check.threshold or self._DEFAULT_CHECK_THRESHOLD`, so a threshold of 0 is
+  reported as 3, matching Pebble. Plain Python, applied verbatim.
+
+**Tests ported:** the two new upstream tests in `test/test_testing.py`
+(`PebbleNoticesMixin.test_get_notices_by_type` and
+`TestChecks.test_check_threshold_of_zero_defaults_to_three`) were added, with
+`ops.testing.Harness` rewritten to `testing.Harness` (this repo imports
+`harness as testing`). Other upstream `test/test_testing.py` changes in the
+range (expected `override:` values in `get_plan()` output) reflect behaviour of
+the installed `ops.pebble`, not the harness, so they were not ported.
+
+Housekeeping: removed a stray "no in-scope changes" paragraph that had been
+left in the 2026-11-01 entry (it contradicted that entry's commit table).
+
+Verified: 291 tests pass on Python 3.8 / ops 2.23.2 and on Python 3.12 /
+ops 3.7.1; `ruff check --preview`, `ruff format --check` and pyright are clean.
+
+---
+
 ## 2026-11-01 — sync from 8e6c7f8 → e5feebf
 
 **Upstream SHA:** `e5feebfc0b45c4aaf27a57ce6fb92e2ca268365d`
@@ -41,9 +87,6 @@ are out of scope.
 events; with ops 2.23 the framework never touches it, so it is an inert
 attribute there (harmless). The other files in that commit (`ops/model.py`,
 `ops/framework.py`) are supplied by the installed `ops` and not vendored here.
-_None — no in-scope changes this cycle._ `git log 8e6c7f8..HEAD` and
-`git diff 8e6c7f8..HEAD` over `ops/_private/` (including `harness.py`) and
-`ops/testing.py` are empty. Only the SHA bump was recorded; no code changed.
 
 ---
 
