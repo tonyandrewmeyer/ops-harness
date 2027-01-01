@@ -127,18 +127,33 @@ Verified: 319 passed / 5 skipped on Python 3.8 + ops 2.23.2 and on Python 3.12
 unknown-fields tests pass. `ruff check --preview`, `ruff format --check` and
 pyright are clean.
 
-### Needs human review
+### Tests fixed for newer ops releases
 
-- **Pre-existing, not caused by this sync:** against the *latest* ops
-  releases (2.23.7, 3.11.0), `TestHarness::test_remove_relation_unit` and
-  `test_relation_validates_access[minion-*]` fail (`RelationDataAccessError`
-  on a non-leader reading its own app databag), plus
-  `TestHarness::test_get_backend_calls` on 2.23.7. They fail identically on
-  `main` before this sync; CI doesn't see them because `uv.lock` pins ops
-  2.23.2 / 3.7.1. Worth a follow-up before bumping the lock.
-- The behaviour changes above (stricter `override` validation on new layers
-  in particular) could break legacy charm test suites that relied on the old,
-  laxer fake Pebble.
+Three tests already failed on `main` against the latest ops releases (2.23.7,
+3.11.0). CI didn't see it because `uv.lock` pins ops 2.23.2 / 3.7.1. In each case
+the test was out of date, not the harness:
+
+- `test_remove_relation_unit` and `test_relation_validates_access[minion-*]`:
+  newer ops refuses every read of a non-leader's own application databag, not only
+  `__getitem__` (upstream `ac22e59d`, in 3.9.0 and 2.23.7). Upstream's test
+  changes from that commit are ported, with the extra `minion` assertions only
+  made when the installed ops validates every read.
+- `test_get_backend_calls`: later 2.23.x releases also pass `relation_name` to the
+  relation backend calls, so `_expected_backend_calls` checks for the parameter
+  rather than for ops 3.x.
+
+The suite passes on ops 2.23.2, 2.23.4, 2.23.6, 2.23.7, 3.7.1, 3.8.0, 3.9.0,
+3.10.0, and 3.11.0.
+
+### Effect of the behaviour changes on charms
+
+- Six of the seven commits are in ops 3.11.0. The Hyrum run for that release
+  (389 charms, compared with 3.10.1) had 7 new failures, and none were from these
+  changes: https://github.com/canonical/operator/pull/3098#issuecomment-7823862034
+- `b494f55` is newer than 3.11.0, so that run doesn't cover it. Of the charms in
+  Hyrum's list (checkouts from November 2026), four repositories call
+  `start_checks` or `stop_checks`. From reading them, each one only passes names
+  from the plan, or catches `APIError`, and none look for a 404.
 
 ---
 

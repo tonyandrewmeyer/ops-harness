@@ -54,15 +54,20 @@ is_linux = platform.system() == 'Linux'
 # The harness supports ops 2.23+. A few behaviours only exist in the 3.x
 # series, so some tests adapt their expectations based on the installed ops.
 _OPS_MAJOR = int(ops.__version__.split('.')[0])
+# These changes were also backported to 2.23.x, so the major version isn't enough.
+_RELATION_LIST_TAKES_NAME = (
+    'relation_name' in inspect.signature(_ModelBackend.relation_list).parameters
+)
+_ALL_DATABAG_READS_VALIDATED = hasattr(ops.RelationDataContent, '_validate_cached_read')
 
 
 def _expected_backend_calls(calls: list[typing.Any]) -> list[typing.Any]:
     """Adapt recorded-backend-call expectations to the installed ops version.
 
-    ops 3.x threads a ``relation_name`` through the relation backend calls;
-    ops 2.x doesn't, so strip it when running against the older series.
+    Newer ops releases, including later 2.23.x ones, pass a ``relation_name``
+    to the relation backend calls. Strip it when the installed ops doesn't.
     """
-    if _OPS_MAJOR >= 3:
+    if _RELATION_LIST_TAKES_NAME:
         return calls
     normalized: list[typing.Any] = []
     for call in calls:
@@ -559,6 +564,9 @@ class TestHarness:
         )
         request.addfinalizer(harness.cleanup)
         harness.begin()
+        # The charm records every databag, including its own application one, so it
+        # needs to be the leader to read them all.
+        harness.set_leader(True)
         harness.charm.observe_relation_events('db')
         # First add a relation and unit
         rel_id = harness.add_relation('db', 'postgresql')
@@ -7718,13 +7726,17 @@ def test_relation_validates_access(
             if self.unit.is_leader():
                 assert local_app_data['k'] == 'local val'  # test read
                 local_app_data['k'] = 'new val'  # test write
+                assert len(local_app_data.items()) == 1
+                assert 'k' in local_app_data
             else:
                 with pytest.raises(ops.RelationDataAccessError):
                     local_app_data['k']
-            # these probably fail at real runtime with a ModelError
-            # but pass here because the validation methods are only hooked up to get/set
-            assert len(local_app_data.items()) == 1
-            assert 'k' in local_app_data
+                # Juju refuses these too, but older ops releases only validate __getitem__.
+                if _ALL_DATABAG_READS_VALIDATED:
+                    with pytest.raises(ops.RelationDataAccessError):
+                        len(local_app_data.items())
+                    with pytest.raises(ops.RelationDataAccessError):
+                        _ = 'k' in local_app_data
 
     harness = testing.Harness(
         Charm,
