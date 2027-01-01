@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import datetime
 import grp
 import importlib
@@ -53,15 +54,20 @@ is_linux = platform.system() == 'Linux'
 # The harness supports ops 2.23+. A few behaviours only exist in the 3.x
 # series, so some tests adapt their expectations based on the installed ops.
 _OPS_MAJOR = int(ops.__version__.split('.')[0])
+# These changes were also backported to 2.23.x, so the major version isn't enough.
+_RELATION_LIST_TAKES_NAME = (
+    'relation_name' in inspect.signature(_ModelBackend.relation_list).parameters
+)
+_ALL_DATABAG_READS_VALIDATED = hasattr(ops.RelationDataContent, '_validate_cached_read')
 
 
 def _expected_backend_calls(calls: list[typing.Any]) -> list[typing.Any]:
     """Adapt recorded-backend-call expectations to the installed ops version.
 
-    ops 3.x threads a ``relation_name`` through the relation backend calls;
-    ops 2.x doesn't, so strip it when running against the older series.
+    Newer ops releases, including later 2.23.x ones, pass a ``relation_name``
+    to the relation backend calls. Strip it when the installed ops doesn't.
     """
-    if _OPS_MAJOR >= 3:
+    if _RELATION_LIST_TAKES_NAME:
         return calls
     normalized: list[typing.Any] = []
     for call in calls:
@@ -558,6 +564,9 @@ class TestHarness:
         )
         request.addfinalizer(harness.cleanup)
         harness.begin()
+        # The charm records every databag, including its own application one, so it
+        # needs to be the leader to read them all.
+        harness.set_leader(True)
         harness.charm.observe_relation_events('db')
         # First add a relation and unit
         rel_id = harness.add_relation('db', 'postgresql')
@@ -3183,8 +3192,10 @@ class TestHarness:
             description: a layer that we can use for testing
             services:
               a:
+                override: replace
                 command: /bin/echo hello from a
               b:
+                override: replace
                 command: /bin/echo hello from b
             """,
         )
@@ -3194,6 +3205,7 @@ class TestHarness:
             summary: test-for-c
             services:
               c:
+                override: replace
                 command: /bin/echo hello from c
             """,
         )
@@ -3202,10 +3214,13 @@ class TestHarness:
             services:
               a:
                 command: /bin/echo hello from a
+                override: replace
               b:
                 command: /bin/echo hello from b
+                override: replace
               c:
                 command: /bin/echo hello from c
+                override: replace
             """)
         harness_plan = harness.get_container_pebble_plan('foo')
         assert harness_plan.to_yaml() == plan.to_yaml()
@@ -3219,6 +3234,7 @@ class TestHarness:
 
         checks:
          bar:
+          override: replace
           http:
            https://example.com/
 
@@ -4162,7 +4178,7 @@ class TestTestingPebbleClient:
                   KEY3: VALUE3
                 on-failure: thing2
                 on-success: thing2
-                override: merge
+                override: replace
                 requires:
                 - thing1
                 - thing2
@@ -4183,12 +4199,14 @@ class TestTestingPebbleClient:
             pebble.Layer("""\
             checks:
                 up:
+                    override: replace
                     level: alive
                     period: 30s
                     threshold: 1
                     exec:
                         command: service nginx status
                 ready-http:
+                    override: replace
                     level: ready
                     period: 30s
                     threshold: 1
@@ -4197,6 +4215,7 @@ class TestTestingPebbleClient:
                         headers:
                             header1: value1
                 ready-tcp:
+                    override: replace
                     level: ready
                     period: 30s
                     threshold: 1
@@ -4282,6 +4301,7 @@ class TestTestingPebbleClient:
             pebble.Layer("""\
             checks:
                 up:
+                    override: replace
                     level: alive
                     period: 30s
                     threshold: 1
@@ -4290,6 +4310,7 @@ class TestTestingPebbleClient:
                         environment:
                             key1: value1
                 ready-http:
+                    override: replace
                     level: ready
                     period: 30s
                     threshold: 1
@@ -4298,6 +4319,7 @@ class TestTestingPebbleClient:
                         headers:
                             header1: value1
                 ready-tcp:
+                    override: replace
                     level: ready
                     period: 30s
                     threshold: 1
@@ -4347,12 +4369,12 @@ class TestTestingPebbleClient:
                     header2: value2
                   url: https://example.com:3100/health
                 level: ready
-                override: merge
+                override: replace
                 period: 30s
                 threshold: 1
               ready-tcp:
                 level: ready
-                override: merge
+                override: replace
                 period: 30s
                 tcp:
                   host: localhost
@@ -4365,7 +4387,7 @@ class TestTestingPebbleClient:
                     key1: value1
                     key2: value2
                 level: alive
-                override: merge
+                override: replace
                 period: 30s
                 threshold: 1
             """)
@@ -4428,6 +4450,7 @@ class TestTestingPebbleClient:
             pebble.Layer("""\
             log-targets:
                 baz:
+                    override: replace
                     type: loki
                     location: https://example123.com:3100/loki/api/v1/push
                     services:
@@ -4455,7 +4478,7 @@ class TestTestingPebbleClient:
                 labels:
                   key1: value1
                 location: https://example123.com:3100/loki/api/v1/push
-                override: merge
+                override: replace
                 services:
                 - foo
                 - foo1
@@ -4464,6 +4487,58 @@ class TestTestingPebbleClient:
             """)
             == client.get_plan().to_yaml()
         )
+
+    @pytest.mark.skipif(
+        not hasattr(pebble.Layer(), '_unknown_fields'),
+        reason="the installed ops.pebble drops layer fields it doesn't model",
+    )
+    def test_add_layer_keeps_unknown_fields(self, client: _TestingPebbleClient):
+        # Pebble fields that aren't modelled are kept in the stored layer when
+        # another layer is combined into it. A made-up section in only the
+        # starting layer is kept as it is. One in both layers is merged by entry:
+        # an entry in the combined layer replaces the one with the same name, and
+        # the rest are kept.
+        client.add_layer(
+            'base',
+            yaml.safe_load("""
+services:
+  foo:
+    override: replace
+    command: echo foo
+    foo: wl1
+    keep: 1
+foos:
+  wl1: {override: replace, user: alice}
+  wl2: {override: replace, user: bob}
+made-up:
+  kept: {value: 1}
+  replaced: {value: 2}
+"""),
+        )
+        client.add_layer(
+            'base',
+            yaml.safe_load("""
+services:
+  foo:
+    override: merge
+    foo: wl2
+made-up:
+  replaced: {value: 3}
+"""),
+            combine=True,
+        )
+        layer = client._layers['base'].to_dict()
+        assert layer['services']['foo'] == {  # type: ignore
+            'override': 'replace',
+            'command': 'echo foo',
+            'foo': 'wl2',
+            'keep': 1,
+        }
+        assert layer['foos'] == {  # type: ignore
+            'wl1': {'override': 'replace', 'user': 'alice'},
+            'wl2': {'override': 'replace', 'user': 'bob'},
+        }
+        assert layer['made-up'] == {'kept': {'value': 1}, 'replaced': {'value': 3}}  # type: ignore
 
     def test_add_layer_not_combined(self, client: _TestingPebbleClient):
         plan = client.get_plan()
@@ -4560,14 +4635,15 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
             command: '/bin/echo foo'
             """,
         )
-        # TODO: jam 2021-04-19 Pebble currently raises a HTTP Error 500 Internal Service Error
-        #  if you don't supply an override directive. That needs to be fixed and this test
-        #  should be updated. https://github.com/canonical/operator/issues/514
-        with pytest.raises(RuntimeError):
+        with pytest.raises(
+            RuntimeError,
+            match='400 Bad Request: layer "foo" must define "override" for service "foo"',
+        ):
             client.add_layer(
                 'foo',
                 """\
@@ -4587,9 +4663,11 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
               foo:
+                override: replace
                 summary: Foo
                 command: '/bin/echo foo'
             """,
@@ -4610,6 +4688,7 @@ class TestTestingPebbleClient:
             services:
               bar:
                 command: /bin/echo bar
+                override: replace
                 summary: Bar
               foo:
                 command: /bin/echo foo new
@@ -4625,9 +4704,11 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
               foo:
+                override: replace
                 summary: Foo
                 command: '/bin/echo foo'
             """,
@@ -4649,10 +4730,11 @@ class TestTestingPebbleClient:
             services:
               bar:
                 command: /bin/echo bar
+                override: replace
                 summary: Bar
               foo:
                 command: /bin/echo foob
-                override: merge
+                override: replace
                 summary: Foo
             """)
             == client.get_plan().to_yaml()
@@ -4665,9 +4747,11 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
               foo:
+                override: replace
                 summary: Foo
                 command: '/bin/echo foo'
             """,
@@ -4686,6 +4770,32 @@ class TestTestingPebbleClient:
                 combine=True,
             )
 
+    def test_add_layer_new_label_no_override(self, client: _TestingPebbleClient):
+        # Pebble checks the overrides in a new layer too.
+        with pytest.raises(
+            RuntimeError,
+            match='400 Bad Request: layer "foo" must define "override" for check "chk"',
+        ):
+            client.add_layer('foo', {'checks': {'chk': {'exec': {'command': 'true'}}}})
+        assert client.get_plan().to_yaml() == '{}\n'
+
+    def test_add_layer_does_not_change_layers(self, client: _TestingPebbleClient):
+        layer = pebble.Layer({
+            'services': {'serv': {'override': 'replace', 'command': 'a', 'after': ['x']}}
+        })
+        client.add_layer('foo', layer)
+        # Pebble has its own copy of the layer, so changing it doesn't change the plan.
+        layer.services['serv'].command = 'changed'
+        merge = pebble.Layer({'services': {'serv': {'override': 'merge', 'after': ['y']}}})
+        client.add_layer('foo', merge, combine=True)
+        client.add_layer('bar', merge)
+        expected = {'override': 'replace', 'command': 'a', 'after': ['x', 'y', 'y']}
+        assert client.get_plan().services['serv'].to_dict() == expected
+        # Getting the plan again doesn't merge the layers into each other again.
+        assert client.get_plan().services['serv'].to_dict() == expected
+        assert layer.services['serv'].after == ['x']
+        assert merge.services['serv'].after == ['y']
+
     def test_get_services_none(self, client: _TestingPebbleClient):
         service_info = client.get_services()
         assert service_info == []
@@ -4697,10 +4807,12 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
             """,
@@ -4726,10 +4838,12 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
             """,
@@ -4756,10 +4870,12 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
             """,
@@ -4797,10 +4913,12 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
             """,
@@ -4817,10 +4935,12 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
             """,
@@ -4839,10 +4959,12 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
             """,
@@ -4852,6 +4974,26 @@ class TestTestingPebbleClient:
         # pebble service unknown says "No matching services" (but exits 0)
         infos = client.get_services(['unknown'])
         assert infos == []
+
+    def test_get_services_empty_names(self, client: _TestingPebbleClient):
+        client.add_layer(
+            'foo',
+            """\
+            summary: foo
+            services:
+              foo:
+                override: replace
+                summary: Foo
+                command: '/bin/echo foo'
+              bar:
+                override: replace
+                summary: Bar
+                command: '/bin/echo bar'
+            """,
+        )
+        # Pebble treats an empty list of names the same as no names.
+        infos = client.get_services([])
+        assert [info.name for info in infos] == ['bar', 'foo']
 
     def test_invalid_start_service(self, client: _TestingPebbleClient):
         with pytest.raises(pebble.APIError):
@@ -4884,6 +5026,7 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
@@ -4906,6 +5049,7 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
@@ -4931,10 +5075,12 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
             """,
@@ -4964,10 +5110,12 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
             """,
@@ -5010,10 +5158,12 @@ class TestTestingPebbleClient:
             summary: foo
             services:
               foo:
+                override: replace
                 summary: Foo
                 startup: enabled
                 command: '/bin/echo foo'
               bar:
+                override: replace
                 summary: Bar
                 command: '/bin/echo bar'
             """,
@@ -6610,6 +6760,7 @@ class TestHandleExec:
         container: ops.Container,
     ):
         service: ops.pebble.ServiceDict = {
+            'override': 'replace',
             'command': 'test',
             'working-dir': '/tmp',
             'user': 'foo',
@@ -7090,6 +7241,16 @@ class PebbleNoticesMixin:
         notices = client.get_notices(types=[pebble.NoticeType.CHANGE_UPDATE], keys=[key])
         assert notices == []
 
+    def test_get_notices_empty_filters(self, client: PebbleClientType):
+        key1 = 'example.com/' + os.urandom(16).hex()
+        key2 = 'example.com/' + os.urandom(16).hex()
+        client.notify(pebble.NoticeType.CUSTOM, key1)
+        client.notify(pebble.NoticeType.CUSTOM, key2)
+
+        # An empty filter is the same as no filter, not a filter that matches nothing.
+        for notices in (client.get_notices(types=[]), client.get_notices(keys=[])):
+            assert {key1, key2} <= {notice.key for notice in notices}
+
 
 class TestNotices(PebbleNoticesMixin):
     @pytest.fixture
@@ -7144,6 +7305,24 @@ class TestCloudSpec:
 
 
 class TestChecks:
+    @pytest.fixture
+    def reset_security_logging(self):
+        """Clear the security-logging cache so the warning fires deterministically.
+
+        Harness does not call setup_root_logging, so on ops 3.x the first call
+        to Container.stop_checks in a worker emits a RuntimeWarning. Because
+        _get_juju_log_and_app_id is functools.cached, subsequent calls would
+        otherwise silently reuse whatever the first test produced. ops 2.x has
+        no security event logging, so there is nothing to reset there.
+        """
+        try:
+            from ops.log import _get_juju_log_and_app_id  # type: ignore[attr-defined]
+        except ImportError:
+            yield
+            return
+        _get_juju_log_and_app_id.cache_clear()
+        yield
+
     @staticmethod
     def _container_with_layer(request: pytest.FixtureRequest):
         layer = pebble.Layer({
@@ -7190,6 +7369,12 @@ class TestChecks:
         assert chk3.failures == 0
         assert chk3.status == pebble.CheckStatus.INACTIVE
 
+    def test_get_checks_empty_names(self, request: pytest.FixtureRequest):
+        container = self._container_with_layer(request)
+        # Pebble treats an empty list of names the same as no names.
+        checks = container.pebble.get_checks(names=[])
+        assert sorted(check.name for check in checks) == ['chk1', 'chk2', 'chk3']
+
     def test_start_checks(self, request: pytest.FixtureRequest):
         container = self._container_with_layer(request)
         changed = container.start_checks('chk1', 'chk2', 'chk3')
@@ -7216,6 +7401,81 @@ class TestChecks:
         for info in container.get_checks('chk1').values():
             assert info.status == pebble.CheckStatus.UP
             assert info.change_id, 'Change ID should not be None or the empty string'
+
+    def test_checks_order(self, request: pytest.FixtureRequest, reset_security_logging: None):
+        harness = testing.Harness(
+            ops.CharmBase,
+            meta='name: mycharm\ncontainers:\n  mycontainer:',
+        )
+        request.addfinalizer(harness.cleanup)
+        harness.set_can_connect('mycontainer', True)
+        harness.begin()
+        container = harness.charm.unit.get_container('mycontainer')
+        container.add_layer(
+            'mylayer',
+            pebble.Layer({
+                'checks': {
+                    'b': {'override': 'replace', 'exec': {'command': 'foo'}},
+                    'a': {'override': 'replace', 'exec': {'command': 'foo'}},
+                }
+            }),
+        )
+        assert [info.name for info in container.pebble.get_checks()] == ['a', 'b']
+        assert list(container.get_checks()) == ['a', 'b']
+        # ops 2.x doesn't log a security event here, so there's no warning.
+        warns = pytest.warns(RuntimeWarning) if _OPS_MAJOR >= 3 else contextlib.nullcontext()
+        with warns:
+            assert container.stop_checks('b', 'a') == ['a', 'b']
+        assert container.start_checks('b', 'a') == ['a', 'b']
+
+    @pytest.mark.parametrize(
+        'action,expected_message',
+        [
+            ('start', 'must specify checks for start action'),
+            ('stop', 'must specify checks for stop action'),
+        ],
+    )
+    def test_start_stop_checks_empty_names(
+        self,
+        request: pytest.FixtureRequest,
+        action: str,
+        expected_message: str,
+    ):
+        container = self._container_with_layer(request)
+        with pytest.raises(pebble.APIError) as exc_info:
+            if action == 'start':
+                container.pebble.start_checks([])
+            else:
+                container.pebble.stop_checks([])
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == expected_message
+
+    def test_start_checks_unknown_atomic(self, request: pytest.FixtureRequest):
+        container = self._container_with_layer(request)
+        with pytest.raises(pebble.APIError) as exc_info:
+            container.start_checks('chk3', 'missing-b', 'missing-a')
+        assert exc_info.value.code == 400
+        assert (
+            exc_info.value.message
+            == 'cannot start checks: cannot find checks in plan: missing-a, missing-b'
+        )
+        chk3 = container.get_checks('chk3')['chk3']
+        assert chk3.status == pebble.CheckStatus.INACTIVE
+        assert chk3.change_id == pebble.ChangeID('')
+
+    def test_stop_checks_unknown_atomic(self, request: pytest.FixtureRequest):
+        container = self._container_with_layer(request)
+        before_change_id = container.get_checks('chk1')['chk1'].change_id
+        with pytest.raises(pebble.APIError) as exc_info:
+            container.stop_checks('chk1', 'missing-b', 'missing-a')
+        assert exc_info.value.code == 400
+        assert (
+            exc_info.value.message
+            == 'cannot stop checks: cannot find checks in plan: missing-a, missing-b'
+        )
+        chk1 = container.get_checks('chk1')['chk1']
+        assert chk1.status == pebble.CheckStatus.UP
+        assert chk1.change_id == before_change_id
 
     def test_check_threshold_of_zero_defaults_to_three(self, request: pytest.FixtureRequest):
         # Pebble treats a check threshold of 0 as unset, and reports the default of 3.
@@ -7404,7 +7664,7 @@ def test_layers_merge_in_plan(request: pytest.FixtureRequest, layer1_name: str, 
     assert service.description == 'desc'
     # Service.startup is always a string, even though we have the enum.
     assert service.startup == pebble.ServiceStartup.ENABLED.value
-    assert service.override == 'merge'
+    assert service.override == 'replace'
     assert service.command == '/bin/sleep 20'
 
     check = plan.checks['server-ready']
@@ -7412,7 +7672,7 @@ def test_layers_merge_in_plan(request: pytest.FixtureRequest, layer1_name: str, 
     assert check.threshold == 10
     assert check.period == '1s'
     assert check.timeout == '28s'
-    assert check.override == 'merge'
+    assert check.override == 'replace'
     assert check.level == pebble.CheckLevel.ALIVE
     assert check.http is not None
     assert check.http.get('url') == 'http://localhost:5050/version'
@@ -7421,7 +7681,7 @@ def test_layers_merge_in_plan(request: pytest.FixtureRequest, layer1_name: str, 
     assert log_target.type == 'loki'
     assert log_target.services == ['server']
     assert log_target.labels == {'foo': 'bar'}
-    assert log_target.override == 'merge'
+    assert log_target.override == 'replace'
     assert log_target.location == 'https://loki2.example.com'
 
 
@@ -7466,13 +7726,17 @@ def test_relation_validates_access(
             if self.unit.is_leader():
                 assert local_app_data['k'] == 'local val'  # test read
                 local_app_data['k'] = 'new val'  # test write
+                assert len(local_app_data.items()) == 1
+                assert 'k' in local_app_data
             else:
                 with pytest.raises(ops.RelationDataAccessError):
                     local_app_data['k']
-            # these probably fail at real runtime with a ModelError
-            # but pass here because the validation methods are only hooked up to get/set
-            assert len(local_app_data.items()) == 1
-            assert 'k' in local_app_data
+                # Juju refuses these too, but older ops releases only validate __getitem__.
+                if _ALL_DATABAG_READS_VALIDATED:
+                    with pytest.raises(ops.RelationDataAccessError):
+                        len(local_app_data.items())
+                    with pytest.raises(ops.RelationDataAccessError):
+                        _ = 'k' in local_app_data
 
     harness = testing.Harness(
         Charm,
@@ -7495,3 +7759,25 @@ my-act:
     harness.begin()  # run Charm.__init__
     harness.run_action('my-act')  # run Charm._on_action
     assert harness.charm.validated
+
+
+def test_list_files_itself_follows_symlink(request: pytest.FixtureRequest):
+    # Like Pebble, listing a link itself reports what it points to, while a link
+    # listed inside a directory keeps the SYMLINK type. ops-harness emulates this
+    # on ops releases whose Container._build_fileinfo can't follow links.
+    harness = testing.Harness(ops.CharmBase, meta='name: mycharm\ncontainers:\n  c:')
+    request.addfinalizer(harness.cleanup)
+    harness.set_can_connect('c', True)
+    harness.begin()
+    container = harness.charm.unit.get_container('c')
+    container.push('/d/f', 'hi', make_dirs=True)
+    root = harness.get_filesystem_root('c')
+    (root / 'ld').symlink_to(root / 'd')
+    (root / 'd' / 'lf').symlink_to(root / 'd' / 'f')
+
+    (info,) = container.list_files('/ld', itself=True)
+    assert (info.path, info.name, info.type) == ('/ld', 'ld', pebble.FileType.DIRECTORY)
+    (info,) = container.list_files('/d/lf', itself=True)
+    assert (info.path, info.name, info.type) == ('/d/lf', 'lf', pebble.FileType.FILE)
+    types = {info.path: info.type for info in container.list_files('/d')}
+    assert types == {'/d/f': pebble.FileType.FILE, '/d/lf': pebble.FileType.SYMLINK}

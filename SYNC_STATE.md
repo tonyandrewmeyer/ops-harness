@@ -10,9 +10,150 @@ compatibility.
 | Item | Value |
 |------|-------|
 | Repository | `canonical/operator` |
-| In-scope file | `ops/_private/harness.py` |
-| ops-harness file | `src/harness/harness.py` |
+| In-scope files | `ops/_private/harness.py`, `ops/_private/pebble_layers.py` (since 2027-01-01) |
+| ops-harness files | `src/harness/harness.py`, `src/harness/_pebble_layers.py` |
 | Out of scope | `testing/` (ops-scenario), `ops/tracing/`, `tracing/` |
+
+---
+
+## 2027-01-01 — sync from f65586f → b494f55
+
+**Upstream SHA:** `b494f5527ec1bc0f965d719f43c938696f5a228e`
+**Synced on:** 2027-01-01
+**Previous SHA:** `f65586f32ef0824d4d0e961c06a8e20a409b7eb7`
+
+### In-scope upstream commits pulled this cycle
+
+| Short SHA | Date | Subject |
+|-----------|------|---------|
+| `5f067bc` | 2026-12-01 | fix: combine Pebble layers in ops.testing the way Pebble does (#2996) |
+| `65ad00f` | 2026-12-02 | refactor: move Pebble layer combining into ops/_private/pebble_layers.py (#3020) |
+| `d7014d9` | 2026-12-04 | fix: treat empty Pebble filters as no filter in ops.testing (#2930) |
+| `1e7b54b` | 2026-12-07 | fix: keep the Pebble layer fields that ops doesn't model (#2960) |
+| `a3a8a48` | 2026-12-09 | test: compare ops.testing's Pebble with real Pebble, call by call (#3046) |
+| `229e7f9` | 2026-12-10 | fix: skip symlinks to directories in pull_path (#3056) |
+| `b494f55` | 2026-12-24 | fix: match Pebble check ordering and name validation in testing client (#3091) |
+
+83 upstream commits landed in `f65586f..b494f55`; these seven touched
+`ops/_private/harness.py` and/or the new `ops/_private/pebble_layers.py`.
+Not synced (out of scope): their `ops/pebble.py` / `ops/model.py` halves (supplied
+by the installed `ops`), `test/test_real_pebble.py` (needs a real Pebble),
+`testing/` (Scenario), and `ops/_private/timeconv.py` (`69ee279`, `2f6b2d5`) —
+the harness does not import `timeconv`.
+
+### Adaptations this cycle
+
+#### A. Vendored `ops/_private/pebble_layers.py` as `src/harness/_pebble_layers.py` (new standing adaptation)
+
+Upstream moved Pebble layer combining out of `harness.py` into a new private
+module (`5f067bc`, `65ad00f`, `1e7b54b`). No released ops 2.x (and no ops 3.x
+older than that change) ships it, so it is vendored. `harness.py` imports it
+as `from . import _pebble_layers as pebble_layers`, so upstream call sites
+(`pebble_layers.combine_layers(...)`) apply unchanged. Changes vs upstream:
+
+- `from .. import pebble` → `from ops import pebble`.
+- `_unknown_fields` (layer fields ops.pebble doesn't model, added to
+  `ops/pebble.py` by `1e7b54b`) only exists in newer ops (present in 3.11.0,
+  absent in 2.23.x and 3.7.1). A small `_unknown_fields(obj)` helper does
+  `getattr(obj, '_unknown_fields', None)`, and every access is guarded. On an
+  ops without it, `ops.pebble` already drops those fields when parsing the
+  layer, so there is nothing to keep — the rest of the combining works the
+  same. This also keeps pyright (run against ops 3.7.1) clean.
+
+Note that this change also stops the harness calling `Service._merge` /
+`Check._merge` / `LogTarget._merge`. Those were removed from `ops.pebble` in
+recent ops (3.11.0 has no `Service._merge`). Before this sync, on ops 3.11.0,
+adding a layer with `override: merge` for an entry already in the plan raised
+`AttributeError`, with or without `combine=True`. If the layer had a new label,
+every later `add_layer` or `get_services` call on that container raised as well.
+
+#### B. `Container._build_fileinfo(follow_symlinks=...)` shim (new standing adaptation)
+
+`229e7f9` makes `list_files(path, itself=True)` report what a symlink points
+to, by calling `Container._build_fileinfo(file, follow_symlinks=itself)`.
+That keyword was added to `ops/model.py` upstream in `73d4cb5` (2026-11) and
+does not exist in ops 2.23.x or 3.7.1. `harness.py` now has a module-level
+`_build_fileinfo(path, *, follow_symlinks)` helper: if the installed ops
+accepts the keyword it is passed through; otherwise, for a link that should be
+followed, the info is built from `path.resolve()` and `path`/`name` are reset
+to the link's own. Verified the three cases (link to dir listed itself, link
+to file listed itself, link inside a listed dir) give identical results on
+ops 2.23.2, 3.7.1 and 3.11.0; added
+`test_list_files_itself_follows_symlink` to cover it.
+
+#### Everything else — applied verbatim
+
+`copy.deepcopy` of a passed-in `Layer`, the stop/restart error-message fixes,
+empty `names`/`types`/`keys` meaning "no filter", check ordering by name, and
+the new `_validate_check_names` (all plain Python, Python 3.8-safe; `tuple[str, ...]`
+and `Iterable[str]` only appear in lazy annotations).
+
+### Behaviour changes charm tests may notice (from upstream, not adaptations)
+
+- `add_layer` now validates `override` on a **new** layer too (previously only
+  when combining into an existing label); a missing/invalid override raises
+  `RuntimeError('400 Bad Request: ...')` (previously `500 Internal Server Error`).
+- `get_plan()` keeps the *existing* `override` when a layer is merged in (so a
+  `replace` base merged with a `merge` layer shows `override: replace`), as Pebble does.
+- `start_checks`/`stop_checks` reject check names not in the plan with a 400
+  (previously 404 for unknown check infos) and an empty list with a 400; results are sorted.
+- `list_files(..., itself=True)` reports what a symlink points to. Harness mounts
+  storage as symlinks, so `container.isdir()` on a storage mount is now `True`
+  (previously `False`), and `list_files` reports a `DIRECTORY` (previously a `SYMLINK`).
+
+### Tests
+
+Ported the upstream `test/test_testing.py` changes in the range (with
+`ops.testing.Harness` → `testing.Harness`). Four hunks had drifted here
+because ops-harness previously expected `override: merge` in merged plans
+(installed-ops behaviour); since the merging is now vendored, the upstream
+versions of those tests (`test_add_layer_merge`,
+`test_add_layer_checks_combine_override_merge`,
+`test_add_layer_log_targets_combine_override_merge`,
+`test_add_layer_combine_override_merge`) and of `test_layers_merge_in_plan`'s
+assertions were adopted verbatim. Other test adaptations:
+
+- `TestChecks.reset_security_logging` fixture: `ops.log._get_juju_log_and_app_id`
+  doesn't exist in ops 2.x, so the import is guarded; `test_checks_order` only
+  expects the `RuntimeWarning` on ops 3.x (same pattern as `test_stop_checks`).
+- `test_add_layer_keeps_unknown_fields` is skipped when the installed
+  `ops.pebble` has no `_unknown_fields` (see A).
+- New `test/test_pebble_layers.py`, ported from upstream (import rewritten to
+  `harness._pebble_layers`); its four unknown-fields tests are skipped on ops
+  without `_unknown_fields`.
+
+Verified: 319 passed / 5 skipped on Python 3.8 + ops 2.23.2 and on Python 3.12
++ ops 3.7.1 (the `uv.lock` versions); on ops 3.11.0 all the new and
+unknown-fields tests pass. `ruff check --preview`, `ruff format --check` and
+pyright are clean.
+
+### Tests fixed for newer ops releases
+
+Three tests already failed on `main` against the latest ops releases (2.23.7,
+3.11.0). CI didn't see it because `uv.lock` pins ops 2.23.2 / 3.7.1. In each case
+the test was out of date, not the harness:
+
+- `test_remove_relation_unit` and `test_relation_validates_access[minion-*]`:
+  newer ops refuses every read of a non-leader's own application databag, not only
+  `__getitem__` (upstream `ac22e59d`, in 3.9.0 and 2.23.7). Upstream's test
+  changes from that commit are ported, with the extra `minion` assertions only
+  made when the installed ops validates every read.
+- `test_get_backend_calls`: later 2.23.x releases also pass `relation_name` to the
+  relation backend calls, so `_expected_backend_calls` checks for the parameter
+  rather than for ops 3.x.
+
+The suite passes on ops 2.23.2, 2.23.4, 2.23.6, 2.23.7, 3.7.1, 3.8.0, 3.9.0,
+3.10.0, and 3.11.0.
+
+### Effect of the behaviour changes on charms
+
+- Six of the seven commits are in ops 3.11.0. The Hyrum run for that release
+  (389 charms, compared with 3.10.1) had 7 new failures, and none were from these
+  changes: https://github.com/canonical/operator/pull/3098#issuecomment-7823862034
+- `b494f55` is newer than 3.11.0, so that run doesn't cover it. Of the charms in
+  Hyrum's list (checkouts from November 2026), four repositories call
+  `start_checks` or `stop_checks`. From reading them, each one only passes names
+  from the plan, or catches `APIError`, and none look for a 404.
 
 ---
 
@@ -359,15 +500,16 @@ so the body is intentionally empty.
 1. Note the `Last-synced SHA` from the most recent entry in this file.
 2. In the `canonical/operator` checkout, run:
    ```
-   git log --oneline <last-sha>..HEAD -- ops/_private/harness.py
+   git log --oneline <last-sha>..HEAD -- ops/_private/harness.py ops/_private/pebble_layers.py
    ```
    to list in-scope upstream commits since the last sync.
 3. Compute the diff:
    ```
-   git diff <last-sha>..HEAD -- ops/_private/harness.py
+   git diff <last-sha>..HEAD -- ops/_private/harness.py ops/_private/pebble_layers.py
    ```
-4. Apply the diff to `src/harness/harness.py`, re-applying the standing
-   adaptations from §1–5 above to any new code.
+4. Apply the diff to `src/harness/harness.py` (and `pebble_layers.py` changes
+   to `src/harness/_pebble_layers.py`), re-applying the standing adaptations
+   from §1–5 above and A–B of the 2027-01-01 entry to any new code.
 5. Update this file: new SHA, date, commit list, and any new adaptation notes.
 6. Branch `sync/upstream-YYYY-MM-DD`, commit
    `chore: sync harness from canonical/operator@<short-sha>`, push, open PR.
