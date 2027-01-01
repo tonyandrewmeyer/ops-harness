@@ -194,7 +194,7 @@ class ActionOutput:
     """The action's results, as set or updated by :meth:`ops.ActionEvent.set_results`."""
 
 
-class ActionFailed(Exception):  # ruff: ignore[error-suffix-on-exception-name]
+class ActionFailed(Exception):  # ruff: ignore[exception-class-without-error-suffix]
     """Raised when :code:`event.fail()` is called during an action handler."""
 
     message: str
