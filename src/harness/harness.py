@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import datetime
 import fnmatch
@@ -54,6 +55,8 @@ from ops import charm, framework, model, pebble, storage
 from ops._private import yaml
 from ops.charm import CharmBase, CharmMeta, RelationRole
 from ops.model import Container, RelationNotFoundError
+
+from . import _pebble_layers as pebble_layers
 
 # ops renamed several internal symbols between the 2.x and 3.x series. The
 # harness supports the full ops 2.23+ range, so it falls back to the older
@@ -3185,6 +3188,27 @@ class _TestingExecProcess:
         raise BrokenPipeError('[Errno 32] Broken pipe')
 
 
+# ops only gained the follow_symlinks argument to Container._build_fileinfo
+# late in the 3.x series; older releases (including all of ops 2.x) always
+# lstat() the path, so a link is reported as a SYMLINK. Emulate the newer
+# behaviour by building the info from the link's target instead.
+_BUILD_FILEINFO_FOLLOWS_SYMLINKS = (
+    'follow_symlinks' in inspect.signature(Container._build_fileinfo).parameters
+)
+
+
+def _build_fileinfo(path: pathlib.Path, *, follow_symlinks: bool) -> pebble.FileInfo:
+    if _BUILD_FILEINFO_FOLLOWS_SYMLINKS:
+        build = typing.cast('Callable[..., pebble.FileInfo]', Container._build_fileinfo)
+        return build(path, follow_symlinks=follow_symlinks)
+    if follow_symlinks and path.is_symlink():
+        info = Container._build_fileinfo(path.resolve())
+        info.path = str(path)
+        info.name = path.name
+        return info
+    return Container._build_fileinfo(path)
+
+
 @_copy_docstrings(pebble.Client)
 class _TestingPebbleClient:
     """This conforms to the interface for pebble.Client but provides canned data.
@@ -3365,7 +3389,7 @@ class _TestingPebbleClient:
         if isinstance(services, str):
             raise TypeError(f'stop_services should take a list of names, not just "{services}"')
         if not services:
-            raise self._api_error(400, 'must specify services for start action')
+            raise self._api_error(400, 'must specify services for stop action')
 
         self._check_connection()
 
@@ -3387,7 +3411,7 @@ class _TestingPebbleClient:
         if isinstance(services, str):
             raise TypeError(f'restart_services should take a list of names, not just "{services}"')
         if not services:
-            raise self._api_error(400, 'must specify services for start action')
+            raise self._api_error(400, 'must specify services for restart action')
 
         self._check_connection()
 
@@ -3437,7 +3461,8 @@ class _TestingPebbleClient:
         if isinstance(layer, (str, dict)):
             layer_obj = pebble.Layer(layer)
         elif isinstance(layer, pebble.Layer):
-            layer_obj = layer
+            # Pebble parses its own copy of the layer, so later changes to it don't alter the plan.
+            layer_obj = copy.deepcopy(layer)
         else:
             raise TypeError(
                 f'layer must be str, dict, or pebble.Layer, not {type(layer).__name__}'
@@ -3445,70 +3470,16 @@ class _TestingPebbleClient:
 
         self._check_connection()
 
+        if label in self._layers and not combine:
+            raise RuntimeError(f'400 Bad Request: layer "{label}" already exists')
+        # Pebble checks the overrides in a new layer, not only when combining into an existing one.
+        try:
+            pebble_layers.combine_layers([(label, layer_obj)], check_override=True)
+        except ValueError as e:
+            raise RuntimeError(f'400 Bad Request: {e}') from None
         if label in self._layers:
-            if not combine:
-                raise RuntimeError(f'400 Bad Request: layer "{label}" already exists')
-            layer = self._layers[label]
-
-            for name, service in layer_obj.services.items():
-                # 'override' is actually single quoted in the real error, but
-                # it shouldn't be, hopefully that gets cleaned up.
-                if not service.override:
-                    raise RuntimeError(
-                        f'500 Internal Server Error: layer "{label}" must define'
-                        f'"override" for service "{name}"'
-                    )
-                if service.override not in ('merge', 'replace'):
-                    raise RuntimeError(
-                        f'500 Internal Server Error: layer "{label}" has invalid '
-                        f'"override" value on service "{name}"'
-                    )
-                elif service.override == 'replace':
-                    layer.services[name] = service
-                elif service.override == 'merge':
-                    if combine and name in layer.services:
-                        layer.services[name]._merge(service)
-                    else:
-                        layer.services[name] = service
-
-            for name, check in layer_obj.checks.items():
-                if not check.override:
-                    raise RuntimeError(
-                        f'500 Internal Server Error: layer "{label}" must define'
-                        f'"override" for check "{name}"'
-                    )
-                if check.override not in ('merge', 'replace'):
-                    raise RuntimeError(
-                        f'500 Internal Server Error: layer "{label}" has invalid '
-                        f'"override" value for check "{name}"'
-                    )
-                elif check.override == 'replace':
-                    layer.checks[name] = check
-                elif check.override == 'merge':
-                    if combine and name in layer.checks:
-                        layer.checks[name]._merge(check)
-                    else:
-                        layer.checks[name] = check
-
-            for name, log_target in layer_obj.log_targets.items():
-                if not log_target.override:
-                    raise RuntimeError(
-                        f'500 Internal Server Error: layer "{label}" must define'
-                        f'"override" for log target "{name}"'
-                    )
-                if log_target.override not in ('merge', 'replace'):
-                    raise RuntimeError(
-                        f'500 Internal Server Error: layer "{label}" has invalid '
-                        f'"override" value for log target "{name}"'
-                    )
-                elif log_target.override == 'replace':
-                    layer.log_targets[name] = log_target
-                elif log_target.override == 'merge':
-                    if combine and name in layer.log_targets:
-                        layer.log_targets[name]._merge(log_target)
-                    else:
-                        layer.log_targets[name] = log_target
-
+            existing = (label, self._layers[label])
+            self._layers[label] = pebble_layers.combine_layers([existing, (label, layer_obj)])
         else:
             self._layers[label] = layer_obj
 
@@ -3539,7 +3510,6 @@ class _TestingPebbleClient:
         self._update_check_infos_from_plan()
 
     def _render_services(self) -> dict[str, pebble.Service]:
-        services: dict[str, pebble.Service] = {}
         # Note that this must done in the order that the layers were added to
         # the dictionary, *not* sorted. If Pebble loads the layers from a
         # directory on startup, then the order of the checks is alphabetical
@@ -3547,40 +3517,18 @@ class _TestingPebbleClient:
         # the order is the order in which the API calls were made. If using this
         # testing class to simulate the former, then care must be taken to run
         # the add_layer calls in alphabetical (by filename) order.
-        for layer in self._layers.values():
-            for name, service in layer.services.items():
-                if name in services and service.override == 'merge':
-                    services[name]._merge(service)
-                else:
-                    services[name] = service
-        return services
+        return pebble_layers.combine_layers(self._layers.items()).services
 
     def _render_checks(self) -> dict[str, pebble.Check]:
-        checks: dict[str, pebble.Check] = {}
-        for layer in self._layers.values():
-            for name, check in layer.checks.items():
-                if name in checks and check.override == 'merge':
-                    checks[name]._merge(check)
-                else:
-                    checks[name] = check
-        return checks
-
-    def _render_log_targets(self) -> dict[str, pebble.LogTarget]:
-        log_targets: dict[str, pebble.LogTarget] = {}
-        for layer in self._layers.values():
-            for name, log_target in layer.log_targets.items():
-                if name in log_targets and log_target.override == 'merge':
-                    log_targets[name]._merge(log_target)
-                else:
-                    log_targets[name] = log_target
-        return log_targets
+        return pebble_layers.combine_layers(self._layers.items()).checks
 
     def get_plan(self) -> pebble.Plan:
         self._check_connection()
+        combined = pebble_layers.combine_layers(self._layers.items())
         plan = pebble.Plan('{}')
-        plan.services.update(self._render_services())
-        plan.checks.update(self._render_checks())
-        plan.log_targets.update(self._render_log_targets())
+        plan.services.update(combined.services)
+        plan.checks.update(combined.checks)
+        plan.log_targets.update(combined.log_targets)
         return plan
 
     def get_services(self, names: list[str] | None = None) -> list[pebble.ServiceInfo]:
@@ -3590,7 +3538,8 @@ class _TestingPebbleClient:
         self._check_connection()
         services = self._render_services()
         infos: list[pebble.ServiceInfo] = []
-        if names is None:
+        # Pebble treats an empty list of names the same as no names: return all services.
+        if not names:
             names = sorted(services.keys())
         for name in sorted(names):
             try:
@@ -3707,7 +3656,9 @@ class _TestingPebbleClient:
         if pattern is not None:
             files = [file for file in files if fnmatch.fnmatch(file.name, pattern)]
 
-        file_infos = [Container._build_fileinfo(file) for file in files]
+        # Like Pebble, report what a link points to when the path itself is listed, but
+        # keep the SYMLINK type for links listed inside a directory.
+        file_infos = [_build_fileinfo(file, follow_symlinks=itself) for file in files]
         for file_info in file_infos:
             rel_path = os.path.relpath(file_info.path, start=self._root)
             rel_path = '/' if rel_path == '.' else '/' + rel_path
@@ -3948,38 +3899,52 @@ class _TestingPebbleClient:
     ) -> list[pebble.CheckInfo]:
         if names is not None:
             names = frozenset(names)
-        return [
-            info
-            for info in self._check_infos.values()
-            if (level is None or level == info.level) and (names is None or info.name in names)
-        ]
+        # Pebble treats an empty set of names the same as no names: return all checks.
+        return sorted(
+            (
+                info
+                for info in self._check_infos.values()
+                if (level is None or level == info.level) and (not names or info.name in names)
+            ),
+            key=lambda info: info.name,
+        )
 
-    def start_checks(self, names: list[str]) -> list[str]:
+    def _validate_check_names(self, action: str, names: Iterable[str]) -> tuple[str, ...]:
         self._check_connection()
+        name_tuple = tuple(names)
+        if not name_tuple:
+            raise self._api_error(400, f'must specify checks for {action} action')
+        plan_checks = self.get_plan().checks
+        missing = [name for name in name_tuple if name not in plan_checks]
+        if missing:
+            missing_names = ', '.join(sorted(missing))
+            raise self._api_error(
+                400, f'cannot {action} checks: cannot find checks in plan: {missing_names}'
+            )
+        return name_tuple
+
+    def start_checks(self, names: Iterable[str]) -> list[str]:
         started: list[str] = []
-        for name in names:
-            if name not in self._check_infos:
-                raise self._api_error(404, f'cannot find check with name "{name}"')
-            info = self._check_infos[name]
-            if not info.change_id:
+        for name in self._validate_check_names('start', names):
+            info = self._check_infos.get(name)
+            # Like Pebble, skip a check that's in the plan but has no check info yet.
+            if info is not None and not info.change_id:
                 self._new_perform_check(info)
                 started.append(name)
-        return started
+        return sorted(started)
 
-    def stop_checks(self, names: list[str]) -> list[str]:
-        self._check_connection()
+    def stop_checks(self, names: Iterable[str]) -> list[str]:
         stopped: list[str] = []
-        for name in names:
-            if name not in self._check_infos:
-                raise self._api_error(404, f'cannot find check with name "{name}"')
-            info = self._check_infos[name]
-            if info.change_id:
+        for name in self._validate_check_names('stop', names):
+            info = self._check_infos.get(name)
+            # Like Pebble, skip a check that's in the plan but has no check info yet.
+            if info is not None and info.change_id:
                 change = self._changes[info.change_id]
                 change.status = pebble.ChangeStatus.ABORT.value
                 info.status = pebble.CheckStatus.INACTIVE
                 info.change_id = pebble.ChangeID('')
                 stopped.append(name)
-        return stopped
+        return sorted(stopped)
 
     def notify(
         self,
@@ -4101,16 +4066,17 @@ class _TestingPebbleClient:
         types: set[str] | None = None,
         keys: set[str] | None = None,
     ) -> bool:
-        # Same logic as NoticeFilter.matches in Pebble.
+        # Same logic as NoticeFilter.matches in Pebble, which treats an empty
+        # list of types or keys the same as no filter.
         # For example: if user_id filter is set and it doesn't match, return False.
         if user_id is not None and not (notice.user_id is None or user_id == notice.user_id):
             return False
         notice_type = (
             notice.type.value if isinstance(notice.type, pebble.NoticeType) else notice.type
         )
-        if types is not None and notice_type not in types:
+        if types and notice_type not in types:
             return False
-        if keys is not None and notice.key not in keys:
+        if keys and notice.key not in keys:
             return False
         return True
 
