@@ -62,9 +62,10 @@ as `from . import _pebble_layers as pebble_layers`, so upstream call sites
 
 Note that this change also stops the harness calling `Service._merge` /
 `Check._merge` / `LogTarget._merge`. Those were removed from `ops.pebble` in
-recent ops (3.11.0 has no `Service._merge`), which made
-`add_layer(..., combine=True)` with `override: merge` raise `AttributeError`
-on current ops before this sync.
+recent ops (3.11.0 has no `Service._merge`). Before this sync, on ops 3.11.0,
+adding a layer with `override: merge` for an entry already in the plan raised
+`AttributeError`, with or without `combine=True`. If the layer had a new label,
+every later `add_layer` or `get_services` call on that container raised as well.
 
 #### B. `Container._build_fileinfo(follow_symlinks=...)` shim (new standing adaptation)
 
@@ -96,6 +97,9 @@ and `Iterable[str]` only appear in lazy annotations).
   `replace` base merged with a `merge` layer shows `override: replace`), as Pebble does.
 - `start_checks`/`stop_checks` reject check names not in the plan with a 400
   (previously 404 for unknown check infos) and an empty list with a 400; results are sorted.
+- `list_files(..., itself=True)` reports what a symlink points to. Harness mounts
+  storage as symlinks, so `container.isdir()` on a storage mount is now `True`
+  (previously `False`), and `list_files` reports a `DIRECTORY` (previously a `SYMLINK`).
 
 ### Tests
 
